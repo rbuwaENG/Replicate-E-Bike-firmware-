@@ -1,0 +1,420 @@
+#include <ESP8266WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+
+/* ------------ MASTERLOOP CONFIG ------------ */
+const char* wifiSsid     = " ";
+const char* wifiPassword = " ";
+
+const char* mqttHost     = " ";
+const uint16_t mqttPort  = 1883;   // plain MQTT
+
+const char* deviceMid    = "ESPTEST001";
+const char* devicePsk    = "qbfRfDyd8fpdqMTN";
+
+/* Observation IDs */
+const uint16_t OBS_STATUS    = 101;
+const uint16_t OBS_TELEMETRY = 102;
+
+/* Command IDs */
+const uint16_t CMD_RESTART      = 100;
+const uint16_t CMD_DOWNLOAD_SETTINGS = 101;
+const uint16_t CMD_UPGRADE_FW   = 102;
+const uint16_t CMD_POLL_SINGLE  = 103;
+const uint16_t CMD_POLL_ALL     = 104;
+const uint16_t CMD_DOCK         = 210;
+const uint16_t CMD_UNDOCK       = 211;
+const uint16_t CMD_LOCK         = 311;
+const uint16_t CMD_UNLOCK       = 310;
+
+/* ------------ HARDWARE ------------ */
+const uint8_t LED_PIN    = LED_BUILTIN; // D4
+const uint8_t BUZZER_PIN = D2;
+
+/* ------------ STATE ------------ */
+WiFiClient wifiClient;
+PubSubClient mqttClient(wifiClient);
+
+unsigned long lastPulse     = 0;
+unsigned long lastTelemetry = 0;
+const unsigned long pulseInterval     = 300000;  // 5 minutes
+const unsigned long telemetryInterval = 60000;   // 1 minute
+
+bool isLocked = true;
+bool isArmed  = false;
+bool isDocked = true;
+
+const unsigned long long EPOCH_TICKS = 621355968000000000ULL;   // Offset between 0001-01-01 and 1970-01-01
+const unsigned long long TICKS_PER_SECOND = 10000000ULL;        // 10 million ticks per second
+
+/* ------------ HELPERS ------------ */
+void setConnectionLed(bool connected) {
+  digitalWrite(LED_PIN, connected ? HIGH : LOW);
+}
+
+void buzz(uint16_t onTime, uint16_t offTime, uint8_t repeats) {
+  for (uint8_t i = 0; i < repeats; i++) {
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(onTime);
+    digitalWrite(BUZZER_PIN, HIGH);
+    if (offTime) delay(offTime);
+  }
+}
+
+void buzzForCommand(uint16_t commandId) {
+  uint16_t on  = 90  + (commandId % 10) * 15;
+  uint16_t off = 70  + ((commandId / 10) % 7) * 30;
+  uint8_t  rep = (commandId % 4) + 2;
+  buzz(on, off, rep);
+}
+
+String mkTopic(const String& suffix) {
+  return String(deviceMid) + suffix;
+}
+
+String formatISO8601FromTicks(unsigned long long ticks) {
+  if (ticks < EPOCH_TICKS) {
+    return "1970-01-01T00:00:00.0000000Z";
+  }
+  unsigned long long unixTicks = ticks - EPOCH_TICKS;
+  unsigned long seconds = (unsigned long)(unixTicks / TICKS_PER_SECOND);
+  unsigned long remainder = (unsigned long)(unixTicks % TICKS_PER_SECOND);
+
+  time_t ts = (time_t)seconds;
+  struct tm* tmUtc = gmtime(&ts);
+  if (tmUtc == NULL) {
+    return "1970-01-01T00:00:00.0000000Z";
+  }
+
+  int fractionalTicks = (int)remainder; // 0..9,999,999 (100ns resolution)
+
+  char buffer[40];
+  snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02d.%07dZ",
+           tmUtc->tm_year + 1900, tmUtc->tm_mon + 1, tmUtc->tm_mday,
+           tmUtc->tm_hour, tmUtc->tm_min, tmUtc->tm_sec, fractionalTicks);
+  return String(buffer);
+}
+
+/* ------------ PUBLISHERS ------------ */
+void publishObservation(uint16_t observationId, const JsonDocument& doc,
+                        const char* reason = nullptr) {
+  StaticJsonDocument<256> merged;
+  if (reason) merged["reason"] = reason;
+  for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
+    merged[kv.key()] = kv.value();
+  }
+  char payload[256];
+  serializeJson(merged, payload);
+
+  String topic = mkTopic(".O.") + observationId;
+  Serial.printf("[OBS] %s -> %s\n", topic.c_str(), payload);
+  mqttClient.publish(topic.c_str(), payload, true);
+}
+
+void publishStatus(const String& reason) {
+  StaticJsonDocument<128> doc;
+  doc["locked"] = isLocked;
+  doc["armed"]  = isArmed;
+  doc["docked"] = isDocked;
+  publishObservation(OBS_STATUS, doc, reason.c_str());
+}
+
+void publishTelemetry(const char* reason) {
+  StaticJsonDocument<192> doc;
+  doc["battery"] = 78.4;
+  doc["speed"]   = (isLocked || isDocked) ? 0.0 : 15.4;
+  JsonObject gps = doc.createNestedObject("gps");
+  gps["lat"] = 17.4550;
+  gps["lon"] = 78.3950;
+  publishObservation(OBS_TELEMETRY, doc, reason);
+}
+
+void publishPulse() {
+  StaticJsonDocument<64> doc;
+  doc["alive"] = true;
+  char payload[64];
+  serializeJson(doc, payload);
+  String topic = mkTopic(".P");
+  Serial.printf("[PULSE] %s -> %s\n", topic.c_str(), payload);
+  mqttClient.publish(topic.c_str(), payload, false);
+}
+
+void publishCommandResponse(uint16_t commandId, const String& commandTicks,
+                            bool wasAccepted = true, const char* comment = nullptr) {
+  // Ensure MQTT is connected before attempting to publish
+  if (!mqttClient.connected()) {
+    Serial.printf("[CMD-RSP] ERROR: MQTT not connected! State=%d\n", mqttClient.state());
+    return;
+  }
+
+  unsigned long long parsedTicks = strtoull(commandTicks.c_str(), nullptr, 10);
+  unsigned long long ticks = parsedTicks;
+  if (ticks == 0) {
+    time_t now = time(NULL);
+    if (now < 0) now = 0;
+    ticks = EPOCH_TICKS + (unsigned long long)now * TICKS_PER_SECOND;
+  }
+
+  String responseTicks = (parsedTicks == 0) ? String(ticks) : commandTicks;
+  String timestamp = formatISO8601FromTicks(ticks);
+  String deliveredAt = formatISO8601FromTicks(ticks + TICKS_PER_SECOND);
+
+  // Build response routing key: MID.CR.<commandId>.<ticks>
+  String topicStr = mkTopic(".CR.") + commandId + "." + responseTicks;
+  char topic[128];
+  topicStr.toCharArray(topic, sizeof(topic));
+
+  // Build CommandResponse JSON matching Masterloop format
+  StaticJsonDocument<256> doc;
+  doc["Id"] = commandId;
+  doc["Timestamp"] = timestamp;
+  doc["DeliveredAt"] = deliveredAt;
+  doc["WasAccepted"] = wasAccepted;
+  if (comment) doc["Comment"] = comment;
+
+  char payload[256];
+  serializeJson(doc, payload);
+  Serial.printf("[CMD-RSP] %s -> %s\n", topic, payload);
+  
+  // Retry mechanism with exponential backoff
+  bool published = false;
+  int maxRetries = 5;
+  int retryDelay = 50; // Start with 50ms
+  
+  for (int attempt = 0; attempt < maxRetries && !published; attempt++) {
+    if (attempt > 0) {
+      Serial.printf("[CMD-RSP] Retry attempt %d/%d\n", attempt + 1, maxRetries);
+      delay(retryDelay);
+      retryDelay *= 2; // Exponential backoff: 50ms, 100ms, 200ms, 400ms, 800ms
+      
+      // Re-check connection before retry
+      if (!mqttClient.connected()) {
+        Serial.printf("[CMD-RSP] Connection lost during retry, state=%d\n", mqttClient.state());
+        break;
+      }
+    }
+    
+    // Publish response (retained=false for command responses)
+    published = mqttClient.publish(topic, payload, false);
+    
+    if (published) {
+      // Flush the message by calling loop() multiple times
+      for (int i = 0; i < 10; i++) {
+        mqttClient.loop();
+        delay(1);
+      }
+      Serial.printf("[CMD-RSP] Response published successfully (attempt %d)\n", attempt + 1);
+    } else {
+      Serial.printf("[CMD-RSP] Publish failed (attempt %d), state=%d\n", attempt + 1, mqttClient.state());
+    }
+  }
+  
+  if (!published) {
+    Serial.printf("[CMD-RSP] CRITICAL: Failed to publish after %d attempts!\n", maxRetries);
+  }
+}
+
+/* ------------ COMMAND HANDLING ------------ */
+void handlePollSingle(const String& body) {
+  String field = body;
+  field.replace("\"", "");
+  field.replace("_", "");
+  field.toUpperCase();
+  Serial.printf("[CMD] POLL_SINGLE field=%s\n", field.c_str());
+  if (field == "STATUS" || field == "LOCK" || field == "DOCK" || field == "ARM") {
+    publishStatus("POLL_SINGLE_STATUS");
+  } else if (field == "TELEMETRY") {
+    publishTelemetry("POLL_SINGLE_TELEMETRY");
+  } else {
+    publishStatus("POLL_SINGLE_UNKNOWN");
+  }
+}
+
+void logCommand(uint16_t commandId, const String& routingKey, const String& body) {
+  Serial.printf("[CMD] id=%u topic=%s body=%s\n",
+                commandId, routingKey.c_str(), body.c_str());
+}
+
+void handleCommand(uint16_t commandId, const String& routingKey,
+                   const uint8_t* payload, unsigned int length) {
+
+  String body;
+  for (unsigned int i = 0; i < length; i++) body += (char)payload[i];
+  body.trim();
+  logCommand(commandId, routingKey, body);
+
+  // Extract ticks from routing key FIRST (before any processing)
+  int lastDot = routingKey.lastIndexOf('.');
+  String commandTicks = lastDot > 0 ? routingKey.substring(lastDot + 1) : String(millis());
+
+  // Send command response IMMEDIATELY to prevent expiration
+  Serial.println("[CMD] Sending immediate response");
+  publishCommandResponse(commandId, commandTicks, true, "OK");
+  // Note: publishCommandResponse now handles loop() internally with retries
+
+  buzzForCommand(commandId);
+
+  bool shouldRestart = false;
+  String statusReason = "CMD_" + String(commandId);
+
+  switch (commandId) {
+    case CMD_RESTART:
+      statusReason = "RESTART";
+      shouldRestart = true;
+      break;
+    case CMD_DOWNLOAD_SETTINGS:
+      statusReason = "DOWNLOAD_SETTINGS";
+      break;
+    case CMD_UPGRADE_FW:
+      statusReason = "UPGRADE_FW";
+      break;
+    case CMD_POLL_ALL:
+      statusReason = "POLL_ALL";
+      publishStatus("POLL_ALL_STATUS");
+      publishTelemetry("POLL_ALL_TELEMETRY");
+      break;
+    case CMD_POLL_SINGLE:
+      statusReason = "POLL_SINGLE";
+      handlePollSingle(body);
+      break;
+    case CMD_DOCK:
+      isDocked = true;
+      isLocked = true;
+      statusReason = "DOCK";
+      break;
+    case CMD_UNDOCK:
+      isDocked = false;
+      statusReason = "UNDOCK";
+      break;
+    case CMD_LOCK:
+      isLocked = true;
+      statusReason = "LOCK";
+      break;
+    case CMD_UNLOCK:
+      isLocked = false;
+      statusReason = "UNLOCK";
+      break;
+    default:
+      break;
+  }
+
+  publishStatus(statusReason);
+
+  if (shouldRestart) {
+    Serial.println("[CMD] Restart requested, restarting in 500 ms");
+    delay(500);
+    setConnectionLed(false);
+    ESP.restart();
+  }
+}
+
+uint16_t parseCommandId(const String& routingKey) {
+  int firstDot = routingKey.indexOf('.');
+  int secondDot = routingKey.indexOf('.', firstDot + 1);
+  int thirdDot  = routingKey.indexOf('.', secondDot + 1);
+  if (firstDot < 0 || secondDot < 0 || thirdDot < 0) return 0;
+  String cmd = routingKey.substring(secondDot + 1, thirdDot);
+  return cmd.toInt();
+}
+
+/* ------------ MQTT CALLBACK ------------ */
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String rawTopic(topic);
+  rawTopic.trim();
+  Serial.printf("[MQTT] Topic %s\n", rawTopic.c_str());
+
+  String normalized = rawTopic;
+  normalized.replace('/', '.');
+  normalized.toUpperCase();
+
+  uint16_t commandId = parseCommandId(normalized);
+  if (commandId == 0) {
+    Serial.printf("[MQTT] Ignoring topic %s\n", rawTopic.c_str());
+    return;
+  }
+  handleCommand(commandId, normalized, payload, length);
+}
+
+/* ------------ CONNECTIVITY ------------ */
+void connectWiFi() {
+  Serial.printf("[WIFI] Connecting to %s\n", wifiSsid);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(wifiSsid, wifiPassword);
+  while (WiFi.status() != WL_CONNECTED) {
+    Serial.print('.');
+    delay(2000);
+  }
+  Serial.printf("\n[WIFI] Connected, IP=%s\n", WiFi.localIP().toString().c_str());
+}
+
+void connectMQTT() {
+  while (!mqttClient.connected()) {
+    setConnectionLed(false);
+    String clientId = String(deviceMid);
+    Serial.printf("[MQTT] Connecting as %s\n", clientId.c_str());
+    if (mqttClient.connect(clientId.c_str(), deviceMid, devicePsk)) {
+      Serial.println("[MQTT] Connected");
+      String dotCommands   = mkTopic(".C.#");
+      String slashCommands = String(deviceMid) + "/C/#";
+      mqttClient.subscribe(dotCommands.c_str(), 1);
+      mqttClient.subscribe(slashCommands.c_str(), 1);
+      Serial.printf("[MQTT] Subscribed to %s and %s\n",
+                    dotCommands.c_str(), slashCommands.c_str());
+      publishStatus("CONNECTED");
+      setConnectionLed(true);
+    } else {
+      Serial.printf("[MQTT] Connect failed rc=%d retrying in 2.5s\n", mqttClient.state());
+      delay(2500);
+    }
+  }
+}
+
+/* ------------ SETUP / LOOP ------------ */
+void setup() {
+  pinMode(LED_PIN, OUTPUT);
+  setConnectionLed(false);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, HIGH);
+
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\n=== Dummy Bike Boot ===");
+
+  connectWiFi();
+
+  mqttClient.setServer(mqttHost, mqttPort);
+  mqttClient.setCallback(mqttCallback);
+  connectMQTT();
+}
+
+void loop() {
+  // Check WiFi connection
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[WIFI] Lost connection, reconnecting...");
+    connectWiFi();
+  }
+
+  // Check and maintain MQTT connection
+  if (!mqttClient.connected()) {
+    Serial.printf("[MQTT] Disconnected, state=%d\n", mqttClient.state());
+    connectMQTT();
+  }
+  
+  // Call loop() frequently to process incoming messages and keep connection alive
+  // This is critical for reliable message delivery
+  mqttClient.loop();
+  
+  // Small delay to prevent watchdog issues and allow other tasks
+  delay(10);
+
+  unsigned long now = millis();
+  if (now - lastPulse > pulseInterval) {
+    lastPulse = now;
+    publishPulse();
+  }
+  if (now - lastTelemetry > telemetryInterval) {
+    lastTelemetry = now;
+    publishTelemetry("PERIODIC");
+  }
+}
